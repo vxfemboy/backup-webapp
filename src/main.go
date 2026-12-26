@@ -280,18 +280,19 @@ func (bm *BackupManager) UpdateBackup(id string, filename string, percentage flo
 	defer bm.mu.Unlock()
 
 	if state, exists := bm.activeBackups[id]; exists {
-		state.Filename = filename
-		state.Percentage = percentage
-		state.Status = status
+		// Readers may still be rendering the previous snapshot.
+		next := *state
+		next.Filename = filename
+		next.Percentage = percentage
+		next.Status = status
+		bm.activeBackups[id] = &next
 
-		// Clean up completed or failed backups after some time
 		if status == "completed" || status == "error" {
-			go func(backupID string) {
-				time.Sleep(5 * time.Minute)
+			time.AfterFunc(5*time.Minute, func() {
 				bm.mu.Lock()
-				delete(bm.activeBackups, backupID)
+				delete(bm.activeBackups, id)
 				bm.mu.Unlock()
-			}(id)
+			})
 		}
 	}
 }
@@ -377,23 +378,8 @@ func handleCreateBackup(c *gin.Context) {
 
 		clientChan := make(chan BackupProgress, 10)
 		doneChan := make(chan struct{})
-
-		go func() {
-			filename, err := createBackupWithProgress(clientChan, doneChan)
-			if err != nil {
-				clientChan <- BackupProgress{
-					Status:   "error",
-					Filename: err.Error(),
-				}
-			} else {
-				clientChan <- BackupProgress{
-					Status:     "completed",
-					Filename:   filename,
-					Percentage: 100,
-				}
-			}
-			close(clientChan)
-		}()
+		defer close(doneChan)
+		go streamBackup(clientChan, doneChan)
 
 		c.Stream(func(w io.Writer) bool {
 			select {
@@ -404,7 +390,6 @@ func handleCreateBackup(c *gin.Context) {
 				c.SSEvent("progress", progress)
 				return true
 			case <-c.Request.Context().Done():
-				close(doneChan)
 				return false
 			}
 		})
@@ -513,20 +498,36 @@ func createBackup() (string, error) {
 	return filename, nil
 }
 
-func createBackupWithProgress(clientChan chan BackupProgress, done chan struct{}) (string, error) {
+func streamBackup(clientChan chan BackupProgress, done chan struct{}) {
+	defer close(clientChan)
+	filename, err := createBackupWithProgress(clientChan, done)
+	final := BackupProgress{Status: "completed", Filename: filename, Percentage: 100}
+	if err != nil {
+		final = BackupProgress{Status: "error", Filename: err.Error()}
+	}
+	select {
+	case clientChan <- final:
+	case <-done:
+	}
+}
+
+func createBackupWithProgress(clientChan chan BackupProgress, done chan struct{}) (_ string, err error) {
 	date := time.Now().Format("02-01-2006T15:04:05")
 	filename := fmt.Sprintf("%s-%s.tar.gz", config.Backup.BackupPrefix, date)
 	backupPath := filepath.Join(config.Backup.StoragePath, filename)
 
 	// Start backup tracking
 	state := backupManager.StartBackup()
-	state.Filename = filename
-	state.Status = "starting"
+	backupManager.UpdateBackup(state.ID, filename, 0, "starting")
+	defer func() {
+		if err != nil {
+			backupManager.UpdateBackup(state.ID, filename, 0, "error")
+		}
+	}()
 
-	// Notify starting
-	clientChan <- BackupProgress{
-		Status:   "starting",
-		Filename: filename,
+	select {
+	case clientChan <- BackupProgress{Status: "starting", Filename: filename}:
+	case <-done:
 	}
 
 	file, err := os.Create(backupPath)
