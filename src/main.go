@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -346,6 +347,36 @@ func (pw *ProgressWriter) sendProgressUpdate() {
 	}
 }
 
+type gzipListWriter struct {
+	gin.ResponseWriter
+	gz *gzip.Writer
+}
+
+func (w gzipListWriter) Write(p []byte) (int, error) {
+	return w.gz.Write(p)
+}
+
+func (w gzipListWriter) WriteString(s string) (int, error) {
+	return io.WriteString(w.gz, s)
+}
+
+// Only negotiate an explicit, unweighted gzip offer. Leave ambiguous offers alone.
+func acceptsListGzip(header http.Header) bool {
+	found := false
+	for _, value := range header.Values("Accept-Encoding") {
+		for offer := range strings.SplitSeq(value, ",") {
+			name, _, weighted := strings.Cut(offer, ";")
+			if strings.EqualFold(strings.TrimSpace(name), "gzip") {
+				if found || weighted {
+					return false
+				}
+				found = true
+			}
+		}
+	}
+	return found
+}
+
 func handleBackupList(c *gin.Context) {
 	entries, err := os.ReadDir(config.Backup.StoragePath)
 	if err != nil {
@@ -362,6 +393,30 @@ func handleBackupList(c *gin.Context) {
 
 	// Get any active backup
 	activeBackup := backupManager.GetActiveBackup()
+
+	// Avoid setting up a compressor for small lists.
+	if len(backups) >= 100 {
+		c.Writer.Header().Add("Vary", "Accept-Encoding")
+		if acceptsListGzip(c.Request.Header) {
+			original := c.Writer
+			// NewWriterLevel only returns an error for an invalid level.
+			gz, _ := gzip.NewWriterLevel(original, gzip.BestSpeed)
+			c.Header("Content-Encoding", "gzip")
+			c.Writer = gzipListWriter{original, gz}
+			defer func() {
+				c.Writer = original
+				// Closing an unused compressor would commit a 200 before recovery.
+				if !original.Written() {
+					original.Header().Del("Content-Encoding")
+					return
+				}
+				if err := gz.Close(); err != nil {
+					_ = c.Error(err)
+					c.Abort()
+				}
+			}()
+		}
+	}
 
 	c.HTML(http.StatusOK, "list.html", gin.H{
 		"backups":      backups,
