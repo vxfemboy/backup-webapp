@@ -435,6 +435,22 @@ func handleDownload(c *gin.Context) {
 	c.File(filePath)
 }
 
+const archiveBufferSize = 32 * 1024
+
+func copyArchiveFile(tw *tar.Writer, path string, buf []byte) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("failed to open file: %v", err)
+	}
+	defer file.Close()
+
+	// Hide file.WriteTo so CopyBuffer uses the archive's reusable buffer.
+	if _, err := io.CopyBuffer(tw, struct{ io.Reader }{file}, buf); err != nil {
+		return fmt.Errorf("failed to copy file content: %v", err)
+	}
+	return nil
+}
+
 func createBackup() (string, error) {
 	date := time.Now().Format("02-01-2006T15:04:05")
 	filename := fmt.Sprintf("%s-%s.tar.gz", config.Backup.BackupPrefix, date)
@@ -453,6 +469,7 @@ func createBackup() (string, error) {
 	defer tw.Close()
 
 	// Add each directory to the archive
+	buf := make([]byte, archiveBufferSize)
 	for _, dir := range config.Backup.Dirs {
 		absPath, err := filepath.Abs(dir)
 		if err != nil {
@@ -491,18 +508,7 @@ func createBackup() (string, error) {
 				return nil
 			}
 
-			// Copy file content
-			file, err := os.Open(path)
-			if err != nil {
-				return fmt.Errorf("failed to open file: %v", err)
-			}
-			defer file.Close()
-
-			if _, err := io.Copy(tw, file); err != nil {
-				return fmt.Errorf("failed to copy file content: %v", err)
-			}
-
-			return nil
+			return copyArchiveFile(tw, path, buf)
 		})
 
 		if err != nil {
@@ -566,6 +572,7 @@ func createBackupWithProgress(clientChan chan BackupProgress, done chan struct{}
 		tw := tar.NewWriter(gw)
 
 		// Add each directory to the archive
+		buf := make([]byte, archiveBufferSize)
 		for _, dir := range config.Backup.Dirs {
 			absPath, err := filepath.Abs(dir)
 			if err != nil {
@@ -605,17 +612,7 @@ func createBackupWithProgress(clientChan chan BackupProgress, done chan struct{}
 					return nil
 				}
 
-				file, err := os.Open(path)
-				if err != nil {
-					return fmt.Errorf("failed to open file: %v", err)
-				}
-				defer file.Close()
-
-				if _, err := io.Copy(tw, file); err != nil {
-					return fmt.Errorf("failed to copy file content: %v", err)
-				}
-
-				return nil
+				return copyArchiveFile(tw, path, buf)
 			})
 
 			if err != nil {
